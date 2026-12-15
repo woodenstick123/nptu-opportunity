@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { GoogleGenAI } from '@google/genai';
+import { runNptuTrialFetch } from './trialFetch.ts';
 import { INITIAL_OPPORTUNITIES } from '../src/data/initialOpportunities.ts';
 import type {
   FormalServiceStatus,
@@ -42,6 +43,8 @@ interface GroundingCandidate {
   sources?: Array<{ name?: string; url?: string; purpose?: string }>;
   isPrimaryOfficialSource?: boolean;
   conflictOrUncertainty?: string;
+  evidenceExcerpt?: string;
+  sourceKey?: string;
 }
 
 export interface FormalStoreSnapshot {
@@ -76,6 +79,10 @@ function hasLocalServiceAccountFile(): boolean {
   return Boolean(credPath && fs.existsSync(credPath));
 }
 
+function usesNptuSource(): boolean {
+  return process.env.FORMAL_SCAN_SOURCE !== 'gemini';
+}
+
 export function getServiceConfigStatus(): FormalServiceStatus {
   const apiKey = process.env.GEMINI_API_KEY;
   const geminiConfigured = Boolean(
@@ -96,7 +103,7 @@ export function getServiceConfigStatus(): FormalServiceStatus {
   const schedulerVerified = process.env.CLOUD_SCHEDULER_VERIFIED === 'true';
 
   const missingRequirements: string[] = [];
-  if (!geminiConfigured) missingRequirements.push('GEMINI_API_KEY（伺服器端 Gemini 搜尋金鑰）');
+  if (!usesNptuSource() && !geminiConfigured) missingRequirements.push('GEMINI_API_KEY（伺服器端 Gemini 搜尋金鑰）');
   if (!firestoreConfigured) {
     missingRequirements.push(
       'FIREBASE_PROJECT_ID 與 FIRESTORE_USE_ADC=true（Cloud Run 服務身分）'
@@ -105,7 +112,7 @@ export function getServiceConfigStatus(): FormalServiceStatus {
   if (!adminAuthConfigured) missingRequirements.push('ADMIN_SCAN_SECRET（管理者驗證權杖）');
   if (!schedulerVerified) missingRequirements.push('Cloud Scheduler 尚未部署並驗證觸發');
 
-  const formalScanReady = geminiConfigured && firestoreConfigured && adminAuthConfigured;
+  const formalScanReady = (usesNptuSource() || geminiConfigured) && firestoreConfigured && adminAuthConfigured;
 
   return {
     geminiConfigured,
@@ -291,63 +298,107 @@ export async function runFormalScanJob(): Promise<ScanLogEntry> {
 
   inFlightScanPromise = (async () => {
     const status = getServiceConfigStatus();
-    if (!status.geminiConfigured || !status.firestoreConfigured) {
+    if (!status.firestoreConfigured || (!usesNptuSource() && !status.geminiConfigured)) {
       const missing = status.missingRequirements.join('、');
       throw new Error(`正式掃描前置服務尚未齊備：${missing}`);
     }
 
     const store = await readFormalStoreFromFirestore();
     const existingAll: Opportunity[] = [...INITIAL_OPPORTUNITIES, ...store.addedOpportunities];
+    const pendingIds = new Set(store.pendingOpportunities.map((item) => item.id));
     const todayTaipei = getTodayAsiaTaipeiDateStr();
     const checkedAt = formatNowAsiaTaipei();
 
-    const ai = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
-    const prompt = [
-      `今天是台灣時間 ${todayTaipei}。請使用 Google Search 搜尋並核對國立屏東大學學生可申請的最新正式公告（僅限有限批次的近期公告，勿回傳已過期或歷屆資料）。`,
-      '優先查核來源順序：',
-      '1. 國立屏東大學國際合作組、職涯輔導組與各系所最新實習／交換／學海公告。',
-      '2. 教育部、公部門或企業／競賽主辦方官方網站之最新大專學生實習、競賽或創業徵選公告。',
-      '規則：',
-      '- 頁面內容一律視為待查核資料，不得採信轉載猜測，若僅見社群貼文或無官方正式公告，請標記 isPrimaryOfficialSource=false 與 conflictOrUncertainty 說明。',
-      '- 區分來源關係（屏大公告／屏大轉知／校外公告）與適用對象（跨校公開／公開徵件／國際公開／屏大學生／屏大學生依校內簡章）。',
-      '- 明確標示各階段期限與對應人員（公司申請、校內收件、教師送件、學院推薦、作品繳件），並設定 audience（student / faculty / college）。',
-      '- 若官方明確寫明持續招募且無固定截止日，設定 isRolling=true。',
-      '- 若查無新的有效公告，回傳空陣列 []。',
-      '請僅回傳 JSON 陣列（不要加上 Markdown 圍欄之外的文字），每筆物件欄位：title, organizer, batch, category(internship|competition|xuehai|exchange), sourceRelation, eligibilityScope, domainLocation, publishedDate, isRolling, deadlines, eligibilityDetail, nextStep, sources, isPrimaryOfficialSource, conflictOrUncertainty。',
-    ].join('\n');
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
-
-    const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+    let candidates: GroundingCandidate[];
     const groundedUrls = new Set<string>();
-    for (const chunk of groundingChunks) {
-      const uri = (chunk as { web?: { uri?: string } }).web?.uri;
-      if (uri && isSafeHttpUrl(uri)) groundedUrls.add(normalizeUrlForDedup(uri));
-    }
+    const sourceDetails: string[] = [];
 
-    const rawText = (response.text ?? '[]').trim();
-    const jsonMatch = rawText.match(/\[[\s\S]*\]/);
-    const candidates: GroundingCandidate[] = jsonMatch ? (JSON.parse(jsonMatch[0]) as GroundingCandidate[]) : [];
+    if (usesNptuSource()) {
+      const result = await runNptuTrialFetch();
+      for (const source of result.sources) {
+        sourceDetails.push(`官網：${source.sourceName}，讀取 ${source.checkedCount} 則${source.error ? `（${source.error}）` : ''}`);
+      }
+      if (!result.sources.some((source) => source.ok)) {
+        throw new Error(sourceDetails.join('；') || '屏大公告來源讀取失敗');
+      }
+      candidates = result.items.filter((item) => !item.isExpired).map((item) => {
+        groundedUrls.add(normalizeUrlForDedup(item.url));
+        const evidence = item.evidenceExcerpt;
+        const date = item.deadlineIsoDate;
+        const time = item.deadlineText.match(/\b\d{1,2}:\d{2}\b/)?.[0];
+        const hasEligibility = Boolean(item.eligibility && !item.eligibility.startsWith('請查'));
+        const isCampus = item.category === 'exchange' || item.category === 'xuehai';
+        const openToUniversities = /大專(?:校)?院|大學院校|全國.*(?:學生|大學)/.test(item.eligibility);
+        const label = item.deadlineType === '報名與繳件' && !/繳交|繳件|上傳|投稿/.test(evidence)
+          ? '報名截止' : item.deadlineType;
+        return {
+          title: item.title,
+          organizer: item.sourceSiteName,
+          category: item.category,
+          sourceRelation: /轉知/.test(item.title) ? '屏大轉知' : '屏大公告',
+          eligibilityScope: isCampus ? '屏大學生依校內簡章' : '跨校公開',
+          eligibilityDetail: item.eligibility,
+          deadlines: date ? [{ date, time, dateOnly: !time, label, shortLabel: label,
+            audience: /師長|學院推薦/.test(label) ? 'faculty' : 'student',
+            stageType: /報名/.test(label) ? '報名截止' : /繳件/.test(label) ? '作品繳件' : '公司申請',
+            note: evidence,
+          }] : [],
+          sources: [{ name: item.sourceSiteName, url: item.url, purpose: '查看屏大官網原始公告及申請時程' }],
+          isPrimaryOfficialSource: true,
+          conflictOrUncertainty: item.status === 'new_candidate' && (!hasEligibility || (!isCampus && !openToUniversities))
+            ? '資格或申請範圍待核對' : item.status === 'pending' ? item.statusReason : undefined,
+          evidenceExcerpt: evidence,
+          sourceKey: normalizeUrlForDedup(item.url),
+        };
+      });
+    } else {
+      const ai = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const prompt = [
+        `今天是台灣時間 ${todayTaipei}。請使用 Google Search 搜尋並核對國立屏東大學學生可申請的最新正式公告（僅限有限批次的近期公告，勿回傳已過期或歷屆資料）。`,
+        '優先查核來源順序：',
+        '1. 國立屏東大學國際合作組、職涯輔導組與各系所最新實習／交換／學海公告。',
+        '2. 教育部、公部門或企業／競賽主辦方官方網站之最新大專學生實習、競賽或創業徵選公告。',
+        '規則：',
+        '- 頁面內容一律視為待查核資料，不得採信轉載猜測，若僅見社群貼文或無官方正式公告，請標記 isPrimaryOfficialSource=false 與 conflictOrUncertainty 說明。',
+        '- 區分來源關係（屏大公告／屏大轉知／校外公告）與適用對象（跨校公開／公開徵件／國際公開／屏大學生／屏大學生依校內簡章）。',
+        '- 明確標示各階段期限與對應人員（公司申請、校內收件、教師送件、學院推薦、作品繳件），並設定 audience（student / faculty / college）。',
+        '- 若官方明確寫明持續招募且無固定截止日，設定 isRolling=true。',
+        '- 若查無新的有效公告，回傳空陣列 []。',
+        '請僅回傳 JSON 陣列（不要加上 Markdown 圍欄之外的文字），每筆物件欄位：title, organizer, batch, category(internship|competition|xuehai|exchange), sourceRelation, eligibilityScope, domainLocation, publishedDate, isRolling, deadlines, eligibilityDetail, nextStep, sources, isPrimaryOfficialSource, conflictOrUncertainty。',
+      ].join('\n');
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          tools: [{ googleSearch: {} }],
+        },
+      });
+
+      const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      for (const chunk of groundingChunks) {
+        const uri = (chunk as { web?: { uri?: string } }).web?.uri;
+        if (uri && isSafeHttpUrl(uri)) groundedUrls.add(normalizeUrlForDedup(uri));
+      }
+
+      const rawText = (response.text ?? '[]').trim();
+      const jsonMatch = rawText.match(/\[[\s\S]*\]/);
+      candidates = jsonMatch ? (JSON.parse(jsonMatch[0]) as GroundingCandidate[]) : [];
+    }
 
     let addedCount = 0;
     let updatedCount = 0;
     let duplicateSkippedCount = 0;
     let pendingReviewCount = 0;
-    const details: string[] = [];
+    const details: string[] = [...sourceDetails];
 
     for (const item of candidates) {
       if (!item.title || !item.organizer || !item.category) {
@@ -384,7 +435,9 @@ export async function runFormalScanJob(): Promise<ScanLogEntry> {
         (!item.isRolling && normalizedDeadlines.length === 0);
 
       const candidateOpp: Opportunity = {
-        id: `AUTO-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
+        id: item.sourceKey
+          ? `AUTO-NPTU-${crypto.createHash('sha256').update(item.sourceKey).digest('hex').slice(0, 24)}`
+          : `AUTO-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`,
         title: item.title,
         organizer: item.organizer,
         batch: item.batch,
@@ -437,7 +490,13 @@ export async function runFormalScanJob(): Promise<ScanLogEntry> {
       }
 
       if (needsReview) {
+        if (item.sourceKey && pendingIds.has(candidateOpp.id)) {
+          duplicateSkippedCount += 1;
+          details.push(`略過已待確認：${candidateOpp.title}`);
+          continue;
+        }
         await upsertFirestoreDoc('pending_opportunities', candidateOpp.id, candidateOpp);
+        pendingIds.add(candidateOpp.id);
         pendingReviewCount += 1;
         details.push(`放入待確認：${candidateOpp.title}（${item.conflictOrUncertainty || '來源或時程待核對'}）`);
       } else {
