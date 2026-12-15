@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --bg-canvas: #F6F7F5;
+    --bg-surface: #FFFFFF;
+    --text-primary: #202622;
+    --text-muted: #555F59;
+    --accent-primary: #205441;
+    --accent-hover: #184031;
+    --border-hairline: #DCE2DE;
+  }
+
+  html {
+    background-color: #F6F7F5;
+    color: #202622;
+    font-family: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", "Heiti TC", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 16px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    background-color: #F6F7F5;
+    color: #202622;
+    overflow-x: hidden;
+  }
+
+  button,
+  a,
+  input,
+  select {
+    font-family: inherit;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

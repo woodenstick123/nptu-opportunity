@@ -1,0 +1,6 @@
+{
+  "name": "屏大機會站",
+  "description": "國立屏東大學學生實習、競賽、學海與出國交換機會索引",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
