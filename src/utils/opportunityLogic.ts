@@ -8,12 +8,14 @@ import type {
 
 export const DEMO_REFERENCE_DATE_STR = '2026-12-16';
 
+export type SortMode = 'deadline_asc' | 'default_order';
+
 export const CATEGORY_LABELS: Record<OpportunityCategory | 'all', string> = {
   all: '全部',
   internship: '實習',
   competition: '競賽',
-  xuehai: '學海',
   exchange: '交換',
+  xuehai: '學海',
 };
 
 export interface FilterState {
@@ -33,6 +35,15 @@ export interface EvaluatedOpportunity {
   daysUntilDeadline: number | null;
   sortTier: number;
   sortTimestamp: number;
+}
+
+export interface ListDateDisplay {
+  hasExplicitStudentDeadline: boolean;
+  primaryText: string;
+  dateTypeText: string;
+  secondaryText: string | null;
+  urgencyText: string | null;
+  isMuted: boolean;
 }
 
 /**
@@ -144,10 +155,10 @@ export function evaluateOpportunity(
     daysUntilDeadline = Math.round((deadlineDayStart - refStartMs) / (24 * 60 * 60 * 1000));
   }
 
-  // Sort tiers:
-  // 0: Active dated student deadline (nearest first)
-  // 1: Ongoing / rolling recruitment
-  // 2: Unconfirmed deadline or program info (no student deadline)
+  // Sort tiers for "截止日最近":
+  // 0: Active explicit student deadline (nearest first)
+  // 1: Ongoing / rolling recruitment (no fixed closing date)
+  // 2: Unconfirmed deadline or program info (missing explicit student deadline)
   // 3: Expired or historical reference (last)
   let sortTier = 2;
   let sortTimestamp = Number.MAX_SAFE_INTEGER;
@@ -181,12 +192,118 @@ export function evaluateOpportunity(
   };
 }
 
-export function sortEvaluatedOpportunities(items: EvaluatedOpportunity[]): EvaluatedOpportunity[] {
+export function sortEvaluatedOpportunities(
+  items: EvaluatedOpportunity[],
+  sortMode: SortMode = 'deadline_asc'
+): EvaluatedOpportunity[] {
+  if (sortMode === 'default_order') {
+    return items.slice();
+  }
   return items.slice().sort((a, b) => {
     if (a.sortTier !== b.sortTier) return a.sortTier - b.sortTier;
     if (a.sortTimestamp !== b.sortTimestamp) return a.sortTimestamp - b.sortTimestamp;
     return a.opportunity.id.localeCompare(b.opportunity.id);
   });
+}
+
+/**
+ * Produces normalized, honest date + date-type display for table rows and mobile rows.
+ */
+export function getListDateDisplay(evaluated: EvaluatedOpportunity): ListDateDisplay {
+  const {
+    opportunity: opp,
+    nearestStudentDeadline,
+    allStudentExpired,
+    isHistoricalOrExpired,
+    isWithin7Days,
+    daysUntilDeadline,
+  } = evaluated;
+
+  if (nearestStudentDeadline) {
+    const primaryText = formatDeadlineFull(nearestStudentDeadline);
+    const dateTypeText =
+      nearestStudentDeadline.stageType === '公司申請'
+        ? '申請截止'
+        : nearestStudentDeadline.stageType === '校內收件'
+          ? '校內收件截止'
+          : nearestStudentDeadline.shortLabel || nearestStudentDeadline.stageType;
+
+    const urgencyText =
+      isWithin7Days && daysUntilDeadline !== null && daysUntilDeadline >= 0
+        ? daysUntilDeadline === 0
+          ? '今日截止'
+          : `${daysUntilDeadline} 天後截止`
+        : null;
+
+    const secondaryText = opp.publishedDate ? `公告日期 ${opp.publishedDate}` : null;
+
+    return {
+      hasExplicitStudentDeadline: true,
+      primaryText,
+      dateTypeText,
+      secondaryText,
+      urgencyText,
+      isMuted: false,
+    };
+  }
+
+  if (opp.statusKind === 'ongoing') {
+    return {
+      hasExplicitStudentDeadline: false,
+      primaryText: '截止日未載明',
+      dateTypeText: '持續招募',
+      secondaryText: opp.publishedDate ? `公告日期 ${opp.publishedDate}` : '依官網公告時程',
+      urgencyText: null,
+      isMuted: true,
+    };
+  }
+
+  if (isHistoricalOrExpired) {
+    const lastDeadline = opp.deadlines[opp.deadlines.length - 1];
+    if (allStudentExpired && lastDeadline) {
+      return {
+        hasExplicitStudentDeadline: false,
+        primaryText: formatDeadlineFull(lastDeadline),
+        dateTypeText: '已截止',
+        secondaryText: lastDeadline.stageType,
+        urgencyText: null,
+        isMuted: true,
+      };
+    }
+    return {
+      hasExplicitStudentDeadline: false,
+      primaryText: '截止日未載明',
+      dateTypeText: '歷屆參考',
+      secondaryText: opp.publishedDate ? `公告日期 ${opp.publishedDate}` : '過往案例參考',
+      urgencyText: null,
+      isMuted: true,
+    };
+  }
+
+  if (opp.statusKind === 'program_info') {
+    const facultyDeadline = opp.deadlines.find(
+      (d) => d.audience === 'faculty' || d.audience === 'college'
+    );
+    return {
+      hasExplicitStudentDeadline: false,
+      primaryText: '截止日未載明',
+      dateTypeText: '計畫資訊',
+      secondaryText: facultyDeadline
+        ? `${facultyDeadline.shortLabel} ${formatDeadlineFull(facultyDeadline)}（教師/學院參考）`
+        : '依校內簡章公告',
+      urgencyText: null,
+      isMuted: true,
+    };
+  }
+
+  return {
+    hasExplicitStudentDeadline: false,
+    primaryText: '截止日未載明',
+    dateTypeText: opp.publishedDate ? '公告日期' : '待查原公告',
+    secondaryText: opp.publishedDate ? opp.publishedDate : '期限請查官方原文',
+    urgencyText: null,
+    isMuted: true,
+  };
 }
 
 export function isNptuRelated(opp: Opportunity): boolean {
